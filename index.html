@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Coffee Shop Orders — Single File + CSV Import</title>
+  <!-- Tailwind via CDN; single-file, no external libs beyond CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-100 min-h-screen p-6">
+  <header class="max-w-7xl mx-auto">
+    <h1 class="text-3xl font-bold mb-4 text-center">Coffee Shop Orders</h1>
+
+    <!-- Import summary banner -->
+    <div id="importBanner" class="max-w-3xl mx-auto mb-4"></div>
+
+    <!-- Summary Bar -->
+    <div id="summaryBar" class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4"></div>
+
+    <!-- Controls -->
+    <div class="flex flex-col sm:flex-row items-center justify-center flex-wrap gap-3 mb-6">
+      <button id="addOrderBtn" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg shadow">Add Demo Order</button>
+
+      <label class="flex items-center gap-2 text-sm">
+        <span class="font-medium">Auto-Refresh</span>
+        <select id="autoRefreshSelect" class="border rounded px-3 py-2 bg-white">
+          <option value="off">Off</option>
+          <option value="5">Every 5s</option>
+          <option value="10">Every 10s</option>
+          <option value="30">Every 30s</option>
+          <option value="60">Every 60s</option>
+        </select>
+      </label>
+
+      <input id="csvInput" type="file" accept=".csv" class="hidden" />
+      <button id="uploadCsvBtn" class="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg shadow">Upload CSV</button>
+
+      <button id="resetBtn" class="bg-gray-700 hover:bg-gray-800 text-white px-4 py-2 rounded-lg shadow">Reset Data</button>
+    </div>
+
+    <!-- Alerts & Assistant -->
+    <div id="alertsPanel" class="mb-4"></div>
+    <div id="assistantPanel" class="mb-6"></div>
+  </header>
+
+  <!-- Orders Grid -->
+  <main class="max-w-7xl mx-auto">
+    <div id="ordersGrid" class="grid gap-6 sm:grid-cols-2 lg:grid-cols-3"></div>
+  </main>
+
+  <script>
+    // --- Demo Data ---
+    const demoDrinks = ["Latte", "Cappuccino", "Espresso", "Americano", "Mocha"];
+    const demoPastries = ["Croissant", "Muffin", "Danish", "Bagel"];
+    const demoSnacks = ["Cookie", "Brownie", "Sandwich"];
+
+    // Accepted payment methods for CSV (case-insensitive)
+    const ALLOWED_PAYMENTS = new Set(["cash","card","upi","wallet"]);
+    const DISPLAY_PAYMENT = {
+      cash: "Cash",
+      card: "Card",
+      upi: "UPI",
+      wallet: "Wallet",
+    };
+
+    // Price list used for revenue calc if price_total not present
+    const priceList = {
+      Latte: 4,
+      Cappuccino: 4.5,
+      Espresso: 3,
+      Americano: 3.5,
+      Mocha: 5,
+      Croissant: 2.5,
+      Muffin: 2.5,
+      Danish: 3,
+      Bagel: 2.5,
+      Cookie: 1.5,
+      Brownie: 2,
+      Sandwich: 4,
+    };
+
+    // Seed orders (timestamps set relative to now)
+    const defaultOrders = [
+      { id: 1, customer: "Alice",   items: ["Latte", "Croissant"], status: "Waiting",     payment: "Card",  timestamp: new Date(Date.now() - 11*60*1000).toLocaleString(), price_total: null },
+      { id: 2, customer: "Bob",     items: ["Cappuccino"],          status: "In Progress", payment: "Cash",  timestamp: new Date(Date.now() - 6*60*1000).toLocaleString(),  price_total: null },
+      { id: 3, customer: "Charlie", items: ["Espresso", "Muffin"],  status: "Ready",       payment: "Card",  timestamp: new Date().toLocaleString(),                      price_total: null },
+    ];
+
+    // App state
+    let orders = JSON.parse(JSON.stringify(defaultOrders));
+    const statuses = ["Waiting", "In Progress", "Ready", "Cancelled"];
+    let autoRefreshTimer = null;
+
+    // --- Helpers ---
+    const $ = (id) => document.getElementById(id);
+    const money = (n) => `$${Number(n).toFixed(2)}`;
+
+    function calculateRevenue(order) {
+      if (order.price_total != null && !isNaN(order.price_total)) return Number(order.price_total);
+      return order.items.reduce((sum, item) => sum + (priceList[item] || 0), 0);
+    }
+
+    function badgeClass(status) {
+      switch (status) {
+        case "Ready": return "bg-green-200 text-green-800";
+        case "In Progress": return "bg-yellow-200 text-yellow-800";
+        case "Cancelled": return "bg-gray-300 text-gray-800";
+        default: return "bg-red-200 text-red-800"; // Waiting or unknown
+      }
+    }
+
+    function parseLooseTimestamp(ts) {
+      // Accept ISO or "YYYY-MM-DD HH:MM" by converting space to T
+      if (!ts) return null;
+      const raw = String(ts).trim();
+      let d = new Date(raw);
+      if (isNaN(d)) {
+        const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?$/);
+        if (m) {
+          const iso = `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || "00"}`;
+          d = new Date(iso);
+        }
+      }
+      return isNaN(d) ? null : d;
+    }
+
+    // --- Rendering ---
+    function renderSummary() {
+      const total = orders.length;
+      const ready = orders.filter(o => o.status === "Ready").length;
+      const pending = orders.filter(o => o.status !== "Ready" && o.status !== "Cancelled").length;
+      const revenue = orders.reduce((s, o) => s + calculateRevenue(o), 0);
+
+      $("summaryBar").innerHTML = `
+        <div class="bg-white rounded-xl shadow p-4 text-center">
+          <p class="text-sm text-gray-500">Total Orders</p>
+          <p class="text-2xl font-semibold">${total}</p>
+        </div>
+        <div class="bg-white rounded-xl shadow p-4 text-center">
+          <p class="text-sm text-gray-500">Ready</p>
+          <p class="text-2xl font-semibold text-green-600">${ready}</p>
+        </div>
+        <div class="bg-white rounded-xl shadow p-4 text-center">
+          <p class="text-sm text-gray-500">Pending</p>
+          <p class="text-2xl font-semibold text-yellow-600">${pending}</p>
+        </div>
+        <div class="bg-white rounded-xl shadow p-4 text-center">
+          <p class="text-sm text-gray-500">Revenue</p>
+          <p class="text-2xl font-semibold text-blue-600">${money(revenue)}</p>
+        </div>`;
+    }
+
+    function renderAlerts() {
+      const alerts = [];
+      const now = new Date();
+
+      orders.forEach(order => {
+        const d = parseLooseTimestamp(order.timestamp) || new Date(order.timestamp);
+        const diffMin = isNaN(d) ? 0 : (now - d) / 60000;
+        if (order.status === "Waiting" && diffMin > 10) {
+          alerts.push(`⚠️ Order ${order.id} • ${order.customer}: waiting ${Math.floor(diffMin)}m (>10m)`);
+        }
+        if (order.items.length > 3) {
+          alerts.push(`👥 Order ${order.id} • ${order.customer}: large group (${order.items.length} items)`);
+        }
+        if (order.status === "Cancelled") {
+          alerts.push(`❌ Order ${order.id} • ${order.customer}: cancelled`);
+        }
+      });
+
+      $("alertsPanel").innerHTML = alerts.length
+        ? `<div class="bg-red-50 border border-red-200 rounded-xl p-4">
+             <h2 class="text-lg font-semibold mb-2 text-red-800">Alerts</h2>
+             <ul class="list-disc ml-6 space-y-1 text-red-900">${alerts.map(a => `<li>${a}</li>`).join("")}</ul>
+           </div>`
+        : "";
+    }
+
+    function renderAssistant() {
+      const suggestions = [];
+      const counts = {};
+      orders.forEach(o => o.items.forEach(i => counts[i] = (counts[i] || 0) + 1));
+
+      Object.entries(counts).forEach(([item, count]) => {
+        if (count >= 5) suggestions.push(`💡 Consider prepping more ${item}s — ${count} orders in queue.`);
+        else if (count >= 3) suggestions.push(`💡 ${item} trending — ${count} orders in queue.`);
+      });
+
+      const waiting = orders.filter(o => o.status === "Waiting").length;
+      if (waiting > 5) suggestions.push("💡 Many orders waiting — consider reallocating a barista to expedite.");
+
+      $("assistantPanel").innerHTML = suggestions.length
+        ? `<div class="bg-blue-50 border border-blue-200 rounded-xl p-4">
+             <h2 class="text-lg font-semibold mb-2 text-blue-900">Smart Assistant</h2>
+             <ul class="list-disc ml-6 space-y-1 text-blue-900">${suggestions.map(s => `<li>${s}</li>`).join("")}</ul>
+           </div>`
+        : "";
+    }
+
+    function renderOrders() {
+      const grid = $("ordersGrid");
+      grid.innerHTML = "";
+      orders.forEach((order, idx) => {
+        const card = document.createElement("div");
+        card.className = "bg-white rounded-2xl shadow p-4 flex flex-col justify-between";
+        card.innerHTML = `
+          <div>
+            <div class="flex items-center justify-between mb-2">
+              <h2 class="text-xl font-semibold">${order.customer}</h2>
+              <span class="text-xs px-2 py-1 rounded ${badgeClass(order.status)}">${order.status}</span>
+            </div>
+            <p class="text-gray-600 mb-1"><span class="font-semibold">Items:</span> ${order.items.join(", ")}</p>
+            <p class="text-gray-600 mb-1"><span class="font-semibold">Payment:</span> ${order.payment}</p>
+            <p class="text-gray-600 mb-1"><span class="font-semibold">Revenue:</span> ${money(calculateRevenue(order))}</p>
+            <p class="text-gray-600"><span class="font-semibold">Time:</span> ${order.timestamp}</p>
+          </div>
+          <div class="mt-4 space-y-2">
+            <label class="block text-sm">
+              <span class="sr-only">Update status</span>
+              <select class="w-full border rounded px-3 py-2" aria-label="Update status" onchange="updateStatus(${idx}, this.value)">
+                ${statuses.map(s => `<option value="${s}" ${order.status === s ? "selected" : ""}>${s}</option>`).join("")}
+              </select>
+            </label>
+            <button class="w-full bg-red-600 hover:bg-red-700 text-white px-3 py-2 rounded-lg" onclick="cancelOrder(${idx})">Cancel Order</button>
+          </div>`;
+        grid.appendChild(card);
+      });
+      renderSummary();
+      renderAlerts();
+      renderAssistant();
+    }
+
+    // --- Actions ---
+    function updateStatus(index, newStatus) {
+      orders[index].status = newStatus;
+      renderOrders();
+    }
+
+    function cancelOrder(index) {
+      orders[index].status = "Cancelled";
+      renderOrders();
+    }
+
+    function addDemoOrder() {
+      const id = orders.length ? Math.max(...orders.map(o => o.id)) + 1 : 1;
+      const customer = `Customer ${id}`;
+      const items = [];
+      if (Math.random() > 0.3) items.push(demoDrinks[Math.floor(Math.random() * demoDrinks.length)]);
+      if (Math.random() > 0.4) items.push(demoPastries[Math.floor(Math.random() * demoPastries.length)]);
+      if (Math.random() > 0.5 || items.length === 0) items.push(demoSnacks[Math.floor(Math.random() * demoSnacks.length)]);
+      if (Math.random() > 0.7) items.push(demoDrinks[Math.floor(Math.random() * demoDrinks.length)]);
+      if (Math.random() > 0.8) items.push(demoPastries[Math.floor(Math.random() * demoPastries.length)]);
+      const payment = ["Cash","Card","UPI","Wallet"][Math.floor(Math.random()*4)];
+      const timestamp = new Date().toLocaleString();
+      orders.push({ id, customer, items, status: "Waiting", payment, timestamp, price_total: null });
+      renderOrders();
+    }
+
+    function setAutoRefresh(value) {
+      if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
+      if (value !== "off") {
+        const interval = parseInt(value, 10) * 1000;
+        autoRefreshTimer = setInterval(renderOrders, interval);
+      }
+    }
+
+    function resetData() {
+      orders = JSON.parse(JSON.stringify(defaultOrders));
+      showImportBanner(0, 0, []); // clear banner
+      renderOrders();
+    }
+
+    // --- CSV Import ---
+    // Simple CSV parser that supports quoted fields with commas
+    function parseCSV(text) {
+      text = text.replace(/^\uFEFF/, ''); // strip BOM if present
+      const lines = text.split(/\r?\n/);
+      return lines.filter(l => l.trim().length).map(line => {
+        let inside = false, field = '', row = [];
+        for (let i = 0; i < line.length; i++) {
+          const c = line[i];
+          if (c === '"') {
+            if (inside && line[i+1] === '"') { field += '"'; i++; }
+            else { inside = !inside; }
+          } else if (c === ',' && !inside) {
+            row.push(field); field = '';
+          } else {
+            field += c;
+          }
+        }
+        row.push(field);
+        return row;
+      });
+    }
+
+    function normalizeHeader(name) {
+      return String(name || '').trim().toLowerCase();
+    }
+
+    function mapHeaders(headerRow) {
+      const map = {};
+      headerRow.forEach((h, idx) => { map[normalizeHeader(h)] = idx; });
+      return map;
+    }
+
+    function showImportBanner(imported, skipped, errors) {
+      if (imported === 0 && skipped === 0) { $("importBanner").innerHTML = ''; return; }
+      const hasErrors = errors && errors.length;
+      const detailsId = 'err_' + Math.random().toString(36).slice(2);
+      $("importBanner").innerHTML = `
+        <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-4">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <p class="text-emerald-900"><strong>Imported ${imported}</strong> orders, <strong>skipped ${skipped}</strong> invalid rows.</p>
+            ${hasErrors ? `<button class="text-sm underline" onclick="const el=document.getElementById('${detailsId}'); el.classList.toggle('hidden')">Show/Hide details</button>` : ''}
+          </div>
+          ${hasErrors ? `<div id="${detailsId}" class="mt-2 hidden"><ul class="list-disc ml-5 text-red-800">${errors.map(e => `<li>Row ${e.row}: ${e.reason}</li>`).join('')}</ul></div>` : ''}
+        </div>`;
+    }
+
+    function handleCSVText(text) {
+      const rows = parseCSV(text);
+      if (!rows.length) { showImportBanner(0, 0, [{row: 0, reason: 'Empty file'}]); return; }
+      const header = rows[0];
+      const hmap = mapHeaders(header);
+
+      const required = ['customer_name','items','status','payment_method','timestamp','price_total'];
+      const missingReq = required.filter(k => !(k in hmap));
+      if (missingReq.length) {
+        showImportBanner(0, 0, [{row: 1, reason: `Missing required column(s): ${missingReq.join(', ')}`}]);
+        return;
+      }
+
+      const errors = [];
+      const toAdd = [];
+
+      const statusMap = { 'waiting':'Waiting', 'in progress':'In Progress', 'ready':'Ready', 'cancelled':'Cancelled' };
+
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i];
+        if (!r || r.length === 1 && r[0].trim() === '') continue; // skip blank line
+        const csvRowNum = i + 1; // human-friendly row number
+        const get = (key) => (r[hmap[key]] ?? '').toString().trim();
+
+        const customer_name = get('customer_name');
+        const itemsRaw = get('items');
+        const statusRaw = get('status').toLowerCase();
+        const paymentRaw = get('payment_method').toLowerCase();
+        const timestampRaw = get('timestamp');
+        const priceRaw = get('price_total');
+
+        if (!customer_name) { errors.push({row: csvRowNum, reason: 'Missing customer_name'}); continue; }
+        if (!itemsRaw) { errors.push({row: csvRowNum, reason: 'Missing items'}); continue; }
+        if (!statusRaw) { errors.push({row: csvRowNum, reason: 'Missing status'}); continue; }
+        if (!paymentRaw) { errors.push({row: csvRowNum, reason: 'Missing payment_method'}); continue; }
+        if (!timestampRaw) { errors.push({row: csvRowNum, reason: 'Missing timestamp'}); continue; }
+        if (priceRaw === '' || priceRaw == null) { errors.push({row: csvRowNum, reason: 'Missing price_total'}); continue; }
+
+        if (!(statusRaw in statusMap)) { errors.push({row: csvRowNum, reason: `Invalid status '${statusRaw}'`}); continue; }
+        if (!ALLOWED_PAYMENTS.has(paymentRaw)) { errors.push({row: csvRowNum, reason: `Invalid payment_method '${paymentRaw}'`}); continue; }
+
+        const tdate = parseLooseTimestamp(timestampRaw);
+        if (!tdate) { errors.push({row: csvRowNum, reason: `Invalid timestamp '${timestampRaw}'`}); continue; }
+
+        const price = parseFloat(priceRaw);
+        if (isNaN(price)) { errors.push({row: csvRowNum, reason: `Non-numeric price_total '${priceRaw}'`}); continue; }
+
+        const items = itemsRaw.split(',').map(s => s.trim()).filter(Boolean);
+        if (!items.length) { errors.push({row: csvRowNum, reason: 'Items list is empty'}); continue; }
+
+        toAdd.push({
+          id: null, // set later
+          customer: customer_name,
+          items,
+          status: statusMap[statusRaw],
+          payment: DISPLAY_PAYMENT[paymentRaw],
+          timestamp: tdate.toLocaleString(),
+          price_total: price,
+        });
+      }
+
+      if (!toAdd.length) {
+        showImportBanner(0, errors.length, errors);
+        return; // keep data unchanged
+      }
+
+      const startId = orders.length ? Math.max(...orders.map(o => o.id)) + 1 : 1;
+      toAdd.forEach((o, idx) => { o.id = startId + idx; orders.push(o); });
+      showImportBanner(toAdd.length, errors.length, errors);
+      renderOrders();
+    }
+
+    function handleCSVFile(file) {
+      const reader = new FileReader();
+      reader.onload = (e) => handleCSVText(e.target.result);
+      reader.onerror = () => showImportBanner(0, 0, [{row: 0, reason: 'Failed to read file'}]);
+      reader.readAsText(file);
+    }
+
+    // --- Init ---
+    $("addOrderBtn").addEventListener('click', addDemoOrder);
+    $("autoRefreshSelect").addEventListener('change', (e) => setAutoRefresh(e.target.value));
+    $("uploadCsvBtn").addEventListener('click', () => $("csvInput").click());
+    $("csvInput").addEventListener('change', (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith('.csv')) {
+        showImportBanner(0, 0, [{row: 0, reason: 'Please select a .csv file'}]);
+        e.target.value = '';
+        return;
+      }
+      handleCSVFile(file);
+      e.target.value = '';
+    });
+    $("resetBtn").addEventListener('click', resetData);
+
+    renderOrders();
+  </script>
+</body>
+</html>
